@@ -79,6 +79,14 @@ public class BottleVanisher :
       GameStateMachine<BottleVanisher.States, BottleVanisher.StatesInstance, BottleVanisher, object>.GameInstance
     {
         private FetchChore chore;
+        private int onStorageChangeHandle;
+        private int onOnlyFetchMarkedItemsSettingChangedHandle;
+
+        private static readonly Action<object, object> OnStorageChangeDispatcher =
+            (context, data) => ((StatesInstance)context).OnStorageChange(data);
+
+        private static readonly Action<object, object> OnOnlyFetchMarkedItemsSettingChangedDispatcher =
+            (context, data) => ((StatesInstance)context).OnOnlyFetchMarkedItemsSettingChanged(data);
 
         public MeterController meter { get; private set; }
 
@@ -92,8 +100,9 @@ public class BottleVanisher :
         "meter_arrow",
         "meter_scale"
             });
-            this.Subscribe(-1697596308, new Action<object>(this.OnStorageChange));
-            this.Subscribe(644822890, new Action<object>(this.OnOnlyFetchMarkedItemsSettingChanged));
+            this.onStorageChangeHandle = this.Subscribe((int)GameHashes.OnStorageChange, OnStorageChangeDispatcher, this);
+            // 644822890 == hash of "OnOnlyFetchMarkedItemsSettingChanged" (not exposed as a named GameHashes member)
+            this.onOnlyFetchMarkedItemsSettingChangedHandle = this.Subscribe(644822890, OnOnlyFetchMarkedItemsSettingChangedDispatcher, this);
         }
 
         public void CreateChore()

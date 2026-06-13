@@ -18,12 +18,10 @@ namespace FreeResourceBuildings
 		[SerializeField]
 		public ConduitType conduitType = ConduitType.None;
 
-		[SerializeField]
 		[Serialize]
 		public virtual float Flow
 		{ get; set; } = Mod.Options.defaultGasFlowRate;
 
-		[SerializeField]
 		[Serialize]
 		public float Temp
 		{ get; set; } = 300f;

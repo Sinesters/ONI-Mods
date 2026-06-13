@@ -13,7 +13,6 @@ namespace FreeResourceBuildings
 	[SerializationConfig(MemberSerialization.OptIn)]
 	public class FreeSourceLiquid : FreeSource
 	{
-		[SerializeField]
 		[Serialize]
 		public override float Flow
 		{ get; set; } = Mod.Options.defaultLiquidFlowRate;
