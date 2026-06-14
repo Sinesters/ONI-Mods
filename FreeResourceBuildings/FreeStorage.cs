@@ -123,7 +123,7 @@ namespace FreeResourceBuildings
 				else
 					Debug.LogWarning((object)("Can't find spawnable thing from tag " + id));
 				if (!((Object)gameObject != (Object)null))
-					return null;
+					return result;
 
 				if (gameObject) gameObject.SetActive(true);
 
@@ -159,73 +159,90 @@ namespace FreeResourceBuildings
 
 		public void Sim4000ms(float dt)
 		{
-
-
-			var t = 0f;
-			List<Tag> alreadyAdded = new List<Tag>();
-
-			GameObject[] array = new GameObject[storage.items.Count];
-			var currentTags = storage.GetAllIDsInStorage();
-
-			storage.items.CopyTo(array);
-			var currentItems = array.ToList();
-			var itemsToRemove = new List<UnityEngine.GameObject>();
-			//removing
-			foreach (var item in storage.items)
+			// Nothing selected -> clear any leftovers and bail. Avoids per-tick allocations
+			// and GameObject churn for empty / unconfigured containers.
+			if (selectedTags == null || selectedTags.Length == 0)
 			{
-				if (!selectedTags.Any(tag => item.HasTag(tag)))
+				if (storage.items.Count > 0)
 				{
-					itemsToRemove.Add(item);
+					var leftover = new List<GameObject>(storage.items);
+					foreach (var item in leftover)
+						item?.DeleteObject();
 				}
-				else if (IsRotten(item))
-				{
-					itemsToRemove.Add(item);
-				}
+				storage.capacityKg = 0f;
+				return;
 			}
 
-			foreach (var item in itemsToRemove)
-				item.DeleteObject();
+			// Single pass over current contents: tally stock per selected tag and collect
+			// anything that no longer matches the filter or has rotted.
+			var massByTag = new Dictionary<Tag, float>();
+			var countByTag = new Dictionary<Tag, int>();
+			var massPerUnitByTag = new Dictionary<Tag, float>();
+			List<GameObject> toRemove = null;
 
+			foreach (var item in storage.items)
+			{
+				if (!item) continue;
 
+				Tag match = Tag.Invalid;
+				for (int i = 0; i < selectedTags.Length; i++)
+				{
+					if (item.HasTag(selectedTags[i])) { match = selectedTags[i]; break; }
+				}
+
+				if (match == Tag.Invalid || IsRotten(item))
+				{
+					(toRemove ?? (toRemove = new List<GameObject>())).Add(item);
+					continue;
+				}
+
+				var pe = item.GetComponent<PrimaryElement>();
+				if (pe)
+				{
+					massByTag.TryGetValue(match, out var m);
+					massByTag[match] = m + pe.Mass;
+					if (!massPerUnitByTag.ContainsKey(match))
+						massPerUnitByTag[match] = pe.MassPerUnit;
+				}
+				countByTag.TryGetValue(match, out var c);
+				countByTag[match] = c + 1;
+			}
+
+			if (toRemove != null)
+				foreach (var item in toRemove)
+					item.DeleteObject();
+
+			// Top each selected resource up to its target, spawning only what's missing.
+			float capacity = 0f;
 			foreach (var tag in selectedTags)
 			{
-				if (alreadyAdded.Contains(tag)) continue;
-				alreadyAdded.Add(tag);
-
-
-
-				if (!currentTags.Contains(tag))
+				Element element = ElementLoader.GetElement(tag);
+				if (element != null)
 				{
-					var gos = SpawnContents(tag.ToString(), elementCount);
-					foreach (var go in gos)
-					{
-						storage.Store(go);
-					}
-
+					capacity += elementCount;
+					massByTag.TryGetValue(tag, out var have);
+					float deficit = elementCount - have;
+					if (deficit > 0.01f)
+						StoreSpawned(SpawnContents(tag.ToString(), deficit));
 				}
 				else
 				{
-					Element element = null;
-					GameObject item = null;
-
-					var amount = storage.GetAmountAvailable(tag);
-					element = ElementLoader.GetElement(tag);
-					item = currentItems.Find(x => x.HasTag(tag));
-					var qtd = element == null ? singleItemCount : elementCount;
-					t += element == null ? singleItemCount * item.GetComponent<PrimaryElement>().MassPerUnit : elementCount;
-					if (amount < qtd)
-					{
-						var gos = SpawnContents(tag.ToString(), qtd);
-						foreach (var go in gos)
-						{
-							storage.Store(go);
-						}
-
-					}
+					massPerUnitByTag.TryGetValue(tag, out var mpu);
+					capacity += singleItemCount * (mpu > 0f ? mpu : 1f);
+					countByTag.TryGetValue(tag, out var have);
+					if (have < singleItemCount)
+						StoreSpawned(SpawnContents(tag.ToString(), singleItemCount));
 				}
 			}
 
-			storage.capacityKg = t;
+			storage.capacityKg = capacity;
+		}
+
+		private void StoreSpawned(List<GameObject> spawned)
+		{
+			if (spawned == null) return;
+			foreach (var go in spawned)
+				if (go) storage.Store(go);
 		}
 
 

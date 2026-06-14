@@ -15,7 +15,7 @@ namespace FreeResourceBuildings
 		public CostOptions HowToGetTheseItems { set; get; }
 
 		[JsonProperty]
-		[Option("Discover Items", "If checked will discover all itens usable in each building")]
+		[Option("Discover all items in containers", "ON: every container can stock any resource (auto-discovers all items, including new DLC ones). OFF: containers only show resources your colony has already found.")]
 		public bool DiscoverAllUsableItems { get; set; }
 
 
