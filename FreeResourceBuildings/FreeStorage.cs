@@ -19,18 +19,27 @@ namespace FreeResourceBuildings
 		public int singleItemCount = 10;
 		public int elementCount = 100000;
 		public int singleItemPerTick = 1;
+
+		// When false the building is a pure source: dupes never haul items INTO it (no
+		// StorageFetch delivery chores) — which matters because contents off-filter get
+		// deleted, so deliveries would just destroy resources. Dupes can still take FROM it.
+		protected virtual bool AcceptDeliveries => true;
+
 		protected override void OnPrefabInit()
 		{
 
 			base.OnPrefabInit();
 
-			this.filteredStorage = new FilteredStorage(
-				(KMonoBehaviour)this, 
-				(Tag[])null, 
-				(IUserControlledCapacity)null, 
-				false, 
-				Db.Get().ChoreTypes.StorageFetch
-			);
+			if (AcceptDeliveries)
+			{
+				this.filteredStorage = new FilteredStorage(
+					(KMonoBehaviour)this,
+					(Tag[])null,
+					(IUserControlledCapacity)null,
+					false,
+					Db.Get().ChoreTypes.StorageFetch
+				);
+			}
 
 			filter = FindOrAdd<TreeFilterable>();
 
@@ -41,6 +50,11 @@ namespace FreeResourceBuildings
 		}
 
 		Tag[] selectedTags = new Tag[] { };
+
+		// Cap how many resources we actually spawn per 4s tick, and round-robin through the
+		// selection, so a large filter ("select all") fills gradually and never spikes.
+		private const int MaxSpawnsPerTick = 4;
+		private int spawnCursor;
 
 		private void OnFilterChanged(HashSet<Tag> tags)
 		{
@@ -73,19 +87,26 @@ namespace FreeResourceBuildings
 			foreach (var item in itemsToRemove)
 				item?.DeleteObject();
 
-			if (storage && storage.items != null)
-				foreach (var tag in tags)
-				{
-					if (!storage.items.Any(item => item.HasTag(tag)))
-					{
+			// Don't spawn here. Spawning every newly selected resource synchronously in one
+			// frame (e.g. "select all") spikes/crashes the game. Sim4000ms fills the storage
+			// gradually and throttled instead.
+		}
 
-
-						var gos = SpawnContents(tag.ToString(), elementCount);
-						foreach (var go in gos)
-							storage.Store(go);
-					}
-				}
-
+		// True only for real, storable resource items (ore, refined metals, manufactured
+		// goods, food, etc.). Excludes geysers, comets, buildings and creatures — those
+		// have no Pickupable/PrimaryElement and crash when instantiated standalone.
+		private static bool IsStorableResource(GameObject prefab)
+		{
+			if ((Object)prefab == (Object)null)
+				return false;
+			if (prefab.GetComponent<Pickupable>() == null)
+				return false;
+			if (prefab.GetComponent<PrimaryElement>() == null)
+				return false;
+			var kpid = prefab.GetComponent<KPrefabID>();
+			if (kpid != null && (kpid.HasTag(GameTags.Creature) || kpid.HasTag(GameTags.Egg)))
+				return false;
+			return true;
 		}
 
 		private List<GameObject> SpawnContents(string id, float quantity)
@@ -101,6 +122,12 @@ namespace FreeResourceBuildings
 
 				if (element == null && (Object)prefab != (Object)null)
 				{
+					// CRITICAL: only ever instantiate genuine storable resources. Some filter
+					// tags resolve to world features (geysers, comets) or buildings/creatures;
+					// instantiating those runs their OnSpawn out of context and hard-crashes the
+					// game (e.g. LargeComet/Geyser NullReferenceException in GetTemplateBounds).
+					if (!IsStorableResource(prefab))
+						return result;
 					for (var i = 0; i < singleItemPerTick; i++)
 					{
 						gameObject = Util.KInstantiate(prefab, position);
@@ -142,7 +169,8 @@ namespace FreeResourceBuildings
 			base.OnSpawn();
 
 			this.GetComponent<KAnimControllerBase>().Play((HashedString)"off");
-			this.filteredStorage.FilterChanged();
+			if (this.filteredStorage != null)
+				this.filteredStorage.FilterChanged();
 		}
 
 
@@ -180,15 +208,14 @@ namespace FreeResourceBuildings
 			var massPerUnitByTag = new Dictionary<Tag, float>();
 			List<GameObject> toRemove = null;
 
+			// O(1)-per-item membership test instead of scanning the whole selection per item.
+			var selectedSet = new HashSet<Tag>(selectedTags);
+
 			foreach (var item in storage.items)
 			{
 				if (!item) continue;
 
-				Tag match = Tag.Invalid;
-				for (int i = 0; i < selectedTags.Length; i++)
-				{
-					if (item.HasTag(selectedTags[i])) { match = selectedTags[i]; break; }
-				}
+				Tag match = MatchedTag(item, selectedSet);
 
 				if (match == Tag.Invalid || IsRotten(item))
 				{
@@ -212,30 +239,62 @@ namespace FreeResourceBuildings
 				foreach (var item in toRemove)
 					item.DeleteObject();
 
-			// Top each selected resource up to its target, spawning only what's missing.
+			// Account capacity for every selected resource, but only spawn for up to
+			// MaxSpawnsPerTick of them this tick (round-robin via spawnCursor), so a big
+			// selection can't spawn hundreds of objects in a single frame.
 			float capacity = 0f;
-			foreach (var tag in selectedTags)
+			int spawnsLeft = MaxSpawnsPerTick;
+			int n = selectedTags.Length;
+			for (int step = 0; step < n; step++)
 			{
+				Tag tag = selectedTags[(spawnCursor + step) % n];
 				Element element = ElementLoader.GetElement(tag);
 				if (element != null)
 				{
 					capacity += elementCount;
-					massByTag.TryGetValue(tag, out var have);
-					float deficit = elementCount - have;
-					if (deficit > 0.01f)
-						StoreSpawned(SpawnContents(tag.ToString(), deficit));
+					if (spawnsLeft > 0)
+					{
+						massByTag.TryGetValue(tag, out var have);
+						if (elementCount - have > 0.01f)
+						{
+							StoreSpawned(SpawnContents(tag.ToString(), elementCount - have));
+							spawnsLeft--;
+						}
+					}
 				}
 				else
 				{
 					massPerUnitByTag.TryGetValue(tag, out var mpu);
 					capacity += singleItemCount * (mpu > 0f ? mpu : 1f);
-					countByTag.TryGetValue(tag, out var have);
-					if (have < singleItemCount)
-						StoreSpawned(SpawnContents(tag.ToString(), singleItemCount));
+					if (spawnsLeft > 0)
+					{
+						countByTag.TryGetValue(tag, out var have);
+						if (have < singleItemCount)
+						{
+							StoreSpawned(SpawnContents(tag.ToString(), singleItemCount));
+							spawnsLeft--;
+						}
+					}
 				}
 			}
 
+			// Advance the round-robin window so every resource eventually gets topped up.
+			if (n > 0)
+				spawnCursor = (spawnCursor + MaxSpawnsPerTick) % n;
+
 			storage.capacityKg = capacity;
+		}
+
+		// Which selected tag this item counts as (its element tag, else its prefab tag), in O(1).
+		private static Tag MatchedTag(GameObject item, HashSet<Tag> selected)
+		{
+			var pe = item.GetComponent<PrimaryElement>();
+			if (pe != null && pe.Element != null && selected.Contains(pe.Element.tag))
+				return pe.Element.tag;
+			var kpid = item.GetComponent<KPrefabID>();
+			if (kpid != null && selected.Contains(kpid.PrefabTag))
+				return kpid.PrefabTag;
+			return Tag.Invalid;
 		}
 
 		private void StoreSpawned(List<GameObject> spawned)

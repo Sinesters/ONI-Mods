@@ -14,6 +14,10 @@ namespace FreeResourceBuildings
 		// many magic storages are placed.
 		private static bool s_discovered;
 
+		// Magic Storage is a pure source: dupes never deliver into it (off-filter contents
+		// get deleted, so deliveries would destroy resources).
+		protected override bool AcceptDeliveries => false;
+
 		protected override void OnSpawn()
 		{
 			base.OnSpawn();
@@ -24,57 +28,54 @@ namespace FreeResourceBuildings
 				return;
 			s_discovered = true;
 
-			try
-			{
-				// Specific usable items that aren't part of the standard solid filters.
-				var ids = new List<string>
-				{
-					BasicFabricConfig.ID,
-					WoodLogConfig.ID,
-					SwampLilyFlowerConfig.ID,
-					CrabShellConfig.ID,
-					CrabWoodShellConfig.ID,
-					GeneShufflerRechargeConfig.ID,
-					HeatCubeConfig.ID,
-					OrbitalResearchDatabankConfig.ID,
-					GasGrassHarvestedConfig.ID,
-					TableSaltConfig.ID,
-					EggShellConfig.ID,
-					RotPileConfig.ID,
-				};
-				foreach (var id in ids)
-					DiscoverPrefab(id);
+			// Discovering everything at once on spawn froze the game (~0.4s) and flooded the
+			// UI/notification queue. Spread it across frames instead. Runs once per session.
+			StartCoroutine(DiscoverUsableItemsOverFrames());
+		}
 
-				// Every element (solid / liquid / gas).
-				foreach (var element in ElementLoader.elements)
-				{
-					if (element.tag.ProperName().Contains("MISSING")) continue;
-					DiscoveredResources.Instance.Discover(element.tag, element.GetMaterialCategoryTag());
-				}
+		private System.Collections.IEnumerator DiscoverUsableItemsOverFrames()
+		{
+			const int PerFrame = 12;
+			int sinceYield = 0;
 
-				// Every stockable prefab matching this storage's filters. This automatically
-				// picks up new / DLC items in those categories, with no hardcoded list to maintain.
-				var filters = storage != null ? storage.storageFilters : null;
-				if (filters != null && filters.Count > 0)
-				{
-					foreach (var prefab in Assets.Prefabs)
-					{
-						if (prefab == null) continue;
-						for (int i = 0; i < filters.Count; i++)
-						{
-							if (prefab.HasTag(filters[i]))
-							{
-								DiscoveredResources.Instance.Discover(prefab.PrefabTag, DiscoveredResources.GetCategoryForEntity(prefab));
-								break;
-							}
-						}
-					}
-				}
-			}
-			catch (System.Exception e)
+			// Every element (solid / liquid / gas) so any material can be selected even if
+			// the colony hasn't found it yet.
+			var elements = ElementLoader.elements;
+			for (int i = 0; i < elements.Count; i++)
 			{
-				Debug.LogWarning("[FreeResourceBuildings] item discovery failed: " + e.Message);
+				var element = elements[i];
+				try
+				{
+					if (!element.tag.ProperName().Contains("MISSING"))
+						DiscoveredResources.Instance.Discover(element.tag, element.GetMaterialCategoryTag());
+				}
+				catch { }
+				if (++sinceYield >= PerFrame) { sinceYield = 0; yield return null; }
 			}
+
+			// Specific usable items that aren't simple elements. (No full prefab sweep:
+			// it cost ~0.24s and wrongly discovered world features like geysers/comets.)
+			string[] ids =
+			{
+				BasicFabricConfig.ID, WoodLogConfig.ID, SwampLilyFlowerConfig.ID,
+				CrabShellConfig.ID, CrabWoodShellConfig.ID, GeneShufflerRechargeConfig.ID,
+				HeatCubeConfig.ID, OrbitalResearchDatabankConfig.ID, GasGrassHarvestedConfig.ID,
+				TableSaltConfig.ID, EggShellConfig.ID, RotPileConfig.ID,
+			};
+			foreach (var id in ids)
+			{
+				DiscoverPrefab(id);
+				if (++sinceYield >= PerFrame) { sinceYield = 0; yield return null; }
+			}
+
+			// Bulk-discovering floods DiscoveredResources.newDiscoveries (the "NEW!" badge
+			// tracking), which the game keeps processing for the rest of the session -> the
+			// periodic stutter. That dict isn't saved, so reloading the save cleared it (and
+			// fixed the stutter). Replicate that by clearing it now. The resources stay in
+			// Discovered, so they still appear in container filters.
+			try { DiscoveredResources.Instance.newDiscoveries.Clear(); } catch { }
+
+			Debug.Log("[FreeResourceBuildings] item discovery complete (deferred, NEW! flags cleared).");
 		}
 
 		// Discover a single prefab by id, straight from the prefab (no throwaway instantiation).
